@@ -1,0 +1,228 @@
+<!DOCTYPE html>
+<html lang="fr">
+<head>
+    <meta charset="UTF-8">
+    <title>HIVEZONE - Stable</title>
+    <style>
+        body { margin: 0; overflow: hidden; background: #1a1a1a; font-family: 'Segoe UI', sans-serif; color: white; }
+        #ui { position: absolute; top: 10px; left: 10px; pointer-events: none; z-index: 1000; }
+        .hud-panel { background: rgba(0,0,0,0.8); padding: 15px; border-radius: 8px; margin-bottom: 10px; pointer-events: auto; border: 1px solid #444; box-shadow: 0 4px 10px rgba(0,0,0,0.5); }
+        button { padding: 10px 15px; background: #333; color: white; border: 1px solid #666; cursor: pointer; border-radius: 4px; margin-right: 5px; font-weight: bold; transition: 0.2s; }
+        button:hover { background: #555; border-color: white; }
+        #loginOverlay { position: absolute; top: 0; left: 0; width: 100%; height: 100%; background: rgba(0,0,0,0.95); display: flex; flex-direction: column; align-items: center; justify-content: center; z-index: 2000; pointer-events: auto; }
+        input { padding: 10px; margin: 10px; font-size: 1.2em; border-radius: 4px; border: none; }
+        h1 { font-size: 4em; color: #FFD700; text-shadow: 0 0 20px #DAA520; margin-bottom: 20px; font-style: italic; }
+    </style>
+</head>
+<body>
+
+<div id="loginOverlay">
+    <h1>HIVEZONE</h1>
+    <input type="text" id="playerName" placeholder="Pseudo">
+    <input type="color" id="playerColor" value="#00aaff">
+    <button onclick="startGame()" style="background: #FFD700; color: black; font-size: 1.2em;">DÉPLOYER</button>
+</div>
+
+<div id="ui">
+    <div class="hud-panel">
+        <div>💰 Munitions: <span id="scoreDisplay" style="color: #ffd700; font-weight: bold;">0</span></div>
+        <div>❤️ Santé: <span id="hpDisplay">100</span></div>
+        <div style="color: #00d2ff;">🛡️ Bouclier (A): <span id="shieldDisplay">50</span></div>
+        <div style="color: #ff00ff;">🚀 Vitesse (W): <span id="speedStatus">OFF</span></div>
+    </div>
+    <div class="hud-panel">
+        <h4 style="margin-top:0; border-bottom:1px solid #555; padding-bottom:5px;">Garage</h4>
+        <button id="btn-scout" onclick="buy('scout')">⚡ Scout (50)</button>
+    </div>
+</div>
+
+<div id="game-container"></div>
+
+<script src="https://cdn.socket.io/4.0.0/socket.io.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/two.js/0.8.10/two.min.js"></script>
+
+<script>
+    const socket = io();
+    let myId = null;
+    let myData = {};
+    
+    const container = document.getElementById('game-container');
+    const two = new Two({ fullscreen: true, autostart: true }).appendTo(container);
+
+    const worldGroup = two.makeGroup();
+    const gridGroup = two.makeGroup();
+    const debrisGroup = two.makeGroup(); 
+    const wallsGroup = two.makeGroup();
+    const actorsGroup = two.makeGroup(); 
+    
+    worldGroup.add(gridGroup);
+    worldGroup.add(debrisGroup);
+    worldGroup.add(wallsGroup);
+    worldGroup.add(actorsGroup);
+
+    const actors = {}; 
+    const projectiles = [];
+    const debrisObjects = []; 
+    const inputs = { up: false, down: false, left: false, right: false }; 
+    let mouseAngle = 0;
+
+    function startGame() {
+        const name = document.getElementById('playerName').value || "Soldat";
+        const color = document.getElementById('playerColor').value;
+        socket.emit('set_details', { name: name, color: color });
+        document.getElementById('loginOverlay').style.display = 'none';
+    }
+
+    function buy(type) {
+        if (type !== myData.type && myData.clicks < 50) { alert("Fonds insuffisants !"); return; }
+        socket.emit('buy_tank', type);
+    }
+
+    for (let i = 0; i <= 2400; i += 200) {
+        let l1 = two.makeLine(i, 0, i, 2400); l1.stroke = '#2a2a2a'; l1.linewidth = 2; gridGroup.add(l1);
+        let l2 = two.makeLine(0, i, 2400, i); l2.stroke = '#2a2a2a'; l2.linewidth = 2; gridGroup.add(l2);
+    }
+
+    socket.on('connect', () => myId = socket.id);
+
+    socket.on('init_walls', (walls) => {
+        const toRemove = [];
+        wallsGroup.children.forEach(child => toRemove.push(child));
+        toRemove.forEach(child => child.remove());
+
+        walls.forEach(w => {
+            const wall = two.makeRectangle(w.x + w.w/2, w.y + w.h/2, w.w, w.h);
+            wall.fill = '#FFD700'; wall.stroke = '#DAA520'; wall.linewidth = 5;
+            wallsGroup.add(wall);
+        });
+        two.update();
+    });
+
+    socket.on('game_state', (serverData) => {
+        const players = serverData.players;
+        const serverBullets = serverData.bullets;
+        const serverDebris = serverData.debris || [];
+
+        debrisObjects.forEach(d => d.remove()); debrisObjects.length = 0;
+        serverDebris.forEach(d => {
+            const shape = two.makeRectangle(d.x, d.y, d.size, d.size);
+            shape.fill = d.color; shape.stroke = 'black'; shape.rotation = d.angle;
+            debrisGroup.add(shape); debrisObjects.push(shape);
+        });
+
+        for (let id in actors) { if (!players[id]) { actors[id].group.remove(); delete actors[id]; } }
+
+        for (let id in players) {
+            const p = players[id];
+            if (!actors[id]) {
+                const tankGroup = two.makeGroup();
+                const body = two.makeRectangle(0, 0, p.size, p.size); body.linewidth = 2; 
+                const turretPivot = two.makeGroup();
+                const barrel = two.makeRectangle(p.size * 0.6, 0, p.size * 1.2, 12);
+                barrel.fill = '#999'; barrel.stroke = '#555'; turretPivot.add(barrel);
+
+                const shieldArc = two.makePath(0,0, 0,0);
+                shieldArc.noFill(); shieldArc.stroke = '#00d2ff'; shieldArc.linewidth = 4; shieldArc.opacity = 0;
+                turretPivot.add(shieldArc);
+
+                const text = two.makeText(p.name, 0, -p.size - 25);
+                text.weight = 'bold'; text.size = 14; 
+
+                const hpBg = two.makeRectangle(0, -p.size - 6, 40, 5); hpBg.fill = 'red'; hpBg.noStroke();
+                const hpFg = two.makeRectangle(0, -p.size - 6, 40, 5); hpFg.fill = '#00ff00'; hpFg.noStroke();
+                const shBg = two.makeRectangle(0, -p.size, 40, 5); shBg.fill = '#003366'; shBg.noStroke();
+                const shFg = two.makeRectangle(0, -p.size, 40, 5); shFg.fill = '#00d2ff'; shFg.noStroke();
+
+                tankGroup.add(turretPivot); tankGroup.add(body); tankGroup.add(text);
+                tankGroup.add(hpBg); tankGroup.add(hpFg); tankGroup.add(shBg); tankGroup.add(shFg);
+                actorsGroup.add(tankGroup);
+                actors[id] = { group: tankGroup, body: body, turretPivot: turretPivot, text: text, hpFg: hpFg, shFg: shFg, shieldArc: shieldArc };
+            }
+
+            const actor = actors[id];
+            actor.group.translation.set(p.x, p.y);
+            actor.turretPivot.rotation = p.turret_angle;
+
+            if (p.hit_flash > 0) {
+                actor.body.fill = '#ff0000'; actor.body.stroke = '#fff';
+                actor.text.fill = '#ff0000'; 
+            } else {
+                actor.body.fill = p.color; actor.body.stroke = 'white';
+                actor.text.fill = 'white';
+            }
+
+            actor.text.value = p.name;
+            if (actor.body.width !== p.size) { actor.body.width = p.size; actor.body.height = p.size; }
+
+            actor.hpFg.width = 40 * Math.max(0, p.hp / p.max_hp);
+            actor.shFg.width = 40 * Math.max(0, p.shield_hp / 50);
+
+            if (p.shield_active && p.shield_hp > 0) {
+                actor.shieldArc.opacity = 0.8;
+                const r = 90; const start = -25 * Math.PI / 180; const end = 25 * Math.PI / 180;
+                actor.shieldArc.vertices = [];
+                for(let a = start; a <= end; a+=0.1) actor.shieldArc.vertices.push(new Two.Anchor(Math.cos(a)*r, Math.sin(a)*r));
+            } else {
+                actor.shieldArc.opacity = 0;
+            }
+
+            if (id === myId) {
+                myData = p;
+                document.getElementById('scoreDisplay').innerText = p.clicks;
+                document.getElementById('hpDisplay').innerText = Math.ceil(p.hp);
+                document.getElementById('shieldDisplay').innerText = Math.floor(p.shield_hp);
+                document.getElementById('speedStatus').innerText = p.speed_active ? "ON" : "OFF";
+                worldGroup.translation.set(two.width/2 - p.x, two.height/2 - p.y);
+
+                const btn = document.getElementById('btn-scout');
+                if (p.type === 'scout' && p.ricochet_mode) {
+                    btn.style.background = '#aa00ff'; btn.innerHTML = '🔮 RICOCHET: ON';
+                } else {
+                    btn.style.background = '#333'; btn.innerHTML = '⚡ Scout (50)';
+                }
+            }
+        }
+
+        projectiles.forEach(p => p.remove()); projectiles.length = 0;
+        serverBullets.forEach(b => {
+            const bullet = two.makeCircle(b.x, b.y, 6);
+            if (b.ricochet) {
+                bullet.fill = '#aa00ff'; bullet.linewidth = 2; bullet.stroke = '#fff';
+            } else {
+                bullet.fill = '#ffff00'; bullet.linewidth = 2; bullet.stroke = 'orange';
+            }
+            worldGroup.add(bullet); projectiles.push(bullet);
+        });
+    });
+
+    function updateKeys(key, isPressed) {
+        const k = key.toLowerCase();
+        if (['z','arrowup'].includes(k)) inputs.up = isPressed;
+        if (['q','a','arrowleft'].includes(k)) inputs.left = isPressed;
+        if (['s','arrowdown'].includes(k)) inputs.down = isPressed;
+        if (['d','arrowright'].includes(k)) inputs.right = isPressed;
+    }
+
+    window.addEventListener('keydown', (e) => {
+        const k = e.key.toLowerCase();
+        if (e.key === ' ' && !e.repeat) socket.emit('click_space');
+        if (k === 'a' && !e.repeat) socket.emit('toggle_shield');
+        if (k === 'w' && !e.repeat) socket.emit('toggle_speed');
+        updateKeys(e.key, true);
+    });
+    window.addEventListener('keyup', (e) => updateKeys(e.key, false));
+    
+    window.addEventListener('mousemove', (e) => {
+        const cx = two.width / 2; const cy = two.height / 2;
+        mouseAngle = Math.atan2(e.clientY - cy, e.clientX - cx);
+    });
+    window.addEventListener('mousedown', (e) => {
+        if(e.target.tagName !== 'BUTTON' && e.target.tagName !== 'INPUT') socket.emit('shoot');
+    });
+
+    setInterval(() => {
+        socket.emit('update_input', { up: inputs.up, down: inputs.down, left: inputs.left, right: inputs.right, angle: mouseAngle });
+    }, 1000 / 30);
+</script>
+</body>
+</html>
